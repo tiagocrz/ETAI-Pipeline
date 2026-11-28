@@ -74,6 +74,7 @@ This table is updated after each practical class, so you can always see what cha
 | 8 | XGBoost + feature selection | Merged the class changes: `xgboost` model (`XGBClassifier`) with its search space (incl. the new brakes `gamma`, `reg_alpha`, `min_child_weight`); feature selection as a learned Pipeline step (`VoteSelector`: a random forest, gradient boosting and an L1 logistic regression vote, features with ≥ `min_votes` votes are kept), re-fit in every fold, with `min_votes` tuned alongside the model and assessed by nested CV; cached preprocessing/selection during tuning; kept features printed; `feature_selection` column on the scoreboard. My addition: `compare_runs.py`, which lists the scoreboard and compares any two runs with the corrected paired t-test from the command line. Result: selection keeps 2 of 10 features with no significant loss -- see "Feature selection" below. |
 | 9 | Beyond COMPAS: multiclass target | Option B: predict COMPAS's own risk category `score_text` (Low / Medium / High) with its own config, `config_multiclass.yaml` (`python main.py config_multiclass.yaml`). Removed every binary-only assumption so that the same code runs both tasks (the binary run gives exactly the same results): labels mapped to 0..k-1, full probability matrix with argmax predictions, macro / one-vs-rest metrics, a k × k confusion matrix with per-class AUC, a multiclass target encoder, a one-vs-rest L1 voter in `VoteSelector`, a config path argument in `main.py` and `--config` in `compare_runs.py`. Result: logistic regression with mild class weights reaches all three targets (ROC-AUC OvR 0.761, accuracy 0.632, macro F1 0.548) -- see "Beyond COMPAS" below. |
 | 10 | Missing values + a deployable pipeline | Merged the class changes: the numeric imputer is a setting (`preprocessing.imputation.numeric_strategy`: `median`, `mean`, `knn`, `iterative` (MICE), `random_forest` (missForest)), fitted inside the Pipeline after scaling and recorded on the scoreboard; `main.py` saves the final fitted pipeline to `models/model.joblib` (`output.model_path`, not tracked in git); new `predict.py` predicts a new CSV with it (`data/compas_new_people.csv`). Result: the four imputers tie (all with p ≥ 0.38), so I keep median -- see "Missing values" and "Predicting new data" below. |
+| 11 | Anomaly detection | Merged the class changes: an `AnomalyScore` step (`src/preprocessing.py`) that appends how unusual each person is as a feature -- an Isolation Forest or a Local Outlier Factor fitted on each fold's training rows, inside the Pipeline (`anomaly.method` in `config.yaml`, `none` by default); the method is recorded on the scoreboard and in the run report, and `predict.py` needs no change, since the saved Pipeline contains the fitted detector. My addition: `anomaly_checks.py`, which checks how often the most unusual people reoffend. Result: the score doesn't help (no significant difference, both slightly below no score) -- see "Anomaly scores" below. |
 
 ## Model evaluation
 
@@ -162,6 +163,33 @@ About 10% of rows have a missing numeric value (raw data: `priors_count` 420, `j
 
 I keep **median**: the four imputers are within 0.002 of each other and none differs significantly from median, so the cheapest and simplest one wins. The model-based imputers give little to no gain in this data.
 
+### Anomaly scores
+
+**My guess:** the anomaly score should help, because knowing how unusual each person is would make it easier for the model to give the right weight to each observation.
+
+**Are the people who reoffend the outliers?** `python anomaly_checks.py` scores every development-set row out of fold (preprocessing + detector fitted on the other 4 folds, as inside the pipeline) and compares how often the 5% most unusual people reoffend with everyone else. Overall, 45.1% reoffend.
+
+| Detector | Top 5%: reoffend | Other 95%: reoffend | Share of all reoffenders in the top 5% | ROC-AUC of the score alone | Typical flagged person (median) |
+|---|---|---|---|---|---|
+| Isolation forest | 58.8% | 44.3% | 6.5% | 0.534 | 28 years old, 6 priors |
+| LOF | 57.2% | 44.4% | 6.4% | 0.542 | 24 years old, 1 prior |
+
+*Overall median: 31 years old, 2 priors.*
+
+The most unusual people reoffend more often, but reoffenders are not "the outliers": about 94% of them are outside the top 5%, and the score on its own ranks people barely better than chance (0.5). Isolation forest flags people with many prior offences and LOF mostly young people -- both things the model already sees directly through `age` and `priors_count`.
+
+**Effect on the model.** XGBoost with fixed hyperparameters and median imputation, tuning and feature selection off (with selection on, the selector dropped the anomaly score, so the model never saw it); same 5 folds, only `anomaly.method` changed:
+
+| `anomaly.method` | CV ROC-AUC (mean ± std) | Train–validation gap | Difference vs `none` | Folds `none` wins | p (corrected test) |
+|---|---|---|---|---|---|
+| `none` | **0.724 ± 0.017** | +0.034 | – | – | – |
+| `isolation_forest` | 0.719 ± 0.016 | +0.036 | −0.0047 | 3/5 | 0.316 |
+| `lof` | 0.721 ± 0.016 | +0.040 | −0.0035 | 5/5 | 0.132 |
+
+*Corrected paired test: `python compare_runs.py <idA> <idB>`, with A = the run without the score. Isolation forest vs LOF: p = 0.740.*
+
+**Was my guess right?** No. Neither score improves ROC-AUC: both are slightly below the run without it (LOF in all 5 folds), although no difference is significant. The check above explains why: the score is a weak signal on its own, and the people it flags are unusual mainly because of their age and prior offences, which the model already uses, so it adds little new information, just one more column to split on (the train–validation gap grows slightly). I keep `anomaly.method: "none"`.
+
 ## Beyond COMPAS
 
 Option B: same data, same cleaning, a new target. Instead of `two_year_recid`, the pipeline predicts **COMPAS's own risk category**, `score_text`: **Low** (54%), **Medium** (27%) or **High** (20%).
@@ -233,13 +261,14 @@ Tuned XGBoost has the best ROC-AUC (significantly better than balanced logistic 
 ├── main.py                  # entry point: train, evaluate and save the model
 ├── predict.py               # entry point: predict a new CSV with the saved model (week 10)
 ├── compare_runs.py          # compares two runs on the scoreboard with the corrected paired t-test (week 8)
+├── anomaly_checks.py        # how often the most unusual people (by anomaly score) reoffend, vs everyone else (week 11)
 ├── config.yaml               # all tunable settings live here
 ├── config_multiclass.yaml    # the same settings for the multiclass task (target: score_text) (week 9)
 ├── requirements.txt
 ├── src/
 │   ├── data.py               # loading
-│   ├── preprocessing.py      # row-preserving cleaning (incl. domain-rule checks), training-only de-duplication, deployable preprocessing pipeline, and the split that locks the final test set away (week 4); the numeric imputer as a setting (week 10)
-│   ├── model.py               # model construction (incl. the oblique random forest and AdaBoost builders, week 6; XGBoost, week 8) + VoteSelector, the feature-selection step (week 8) + build_pipeline(): preprocessing + selection + model as one estimator (week 5)
+│   ├── preprocessing.py      # row-preserving cleaning (incl. domain-rule checks), training-only de-duplication, deployable preprocessing pipeline, and the split that locks the final test set away (week 4); the numeric imputer as a setting (week 10); AnomalyScore, the anomaly-score step (week 11)
+│   ├── model.py               # model construction (incl. the oblique random forest and AdaBoost builders, week 6; XGBoost, week 8) + VoteSelector, the feature-selection step (week 8) + build_pipeline(): preprocessing + anomaly score + selection + model as one estimator (week 5)
 │   ├── evaluate.py           # stratified k-fold cross-validation, out-of-fold report + fairness check (week 4), corrected paired test to compare two models (week 6), several metrics and out-of-fold probabilities (week 7)
 │   ├── tuning.py             # hyperparameter tuning with Optuna + nested cross-validation (week 5)
 │   └── results.py            # saves each run's report to disk, and its scores to the runs table (week 7)
